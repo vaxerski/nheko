@@ -88,16 +88,21 @@ threadFallbackEventId(const std::string &room_id, const std::string &thread_id)
     return thread_id;
 }
 
-QUrl
-MediaUpload::thumbnailDataUrl() const
+// small enough for the upload box, so the data url stays cheap to encode and for QML to decode
+static QUrl
+previewUrlFor(const QImage &img)
 {
-    if (thumbnail_.isNull())
+    if (img.isNull())
         return {};
+
+    const QImage preview = img.width() > 400 || img.height() > 400
+                             ? img.scaled(400, 400, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                             : img;
 
     QByteArray byteArray;
     QBuffer buffer(&byteArray);
     buffer.open(QIODevice::WriteOnly);
-    thumbnail_.save(&buffer, "PNG");
+    preview.save(&buffer, "PNG");
     QString base64 = QString::fromUtf8(byteArray.toBase64());
     return QStringLiteral("data:image/png;base64,") + base64;
 }
@@ -1193,13 +1198,15 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
             QImage thumbnail = img.scaled(std::min(800, img.width()),
                                           std::min(800, img.height()),
                                           Qt::KeepAspectRatioByExpanding);
+            QUrl preview     = previewUrlFor(thumbnail);
             QString blurhash = blurhashFor(img);
 
             QMetaObject::invokeMethod(
               QCoreApplication::instance(),
-              [self, dimensions = img.size(), thumbnail, blurhash]() mutable {
+              [self, dimensions = img.size(), thumbnail, preview, blurhash]() mutable {
                   if (self)
-                      self->finishProcessing(dimensions, std::move(thumbnail), std::move(blurhash));
+                      self->finishProcessing(
+                        dimensions, std::move(thumbnail), std::move(preview), std::move(blurhash));
               });
         });
     } else if (mimeClass_ == u"video" || mimeClass_ == u"audio") {
@@ -1227,7 +1234,7 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
 
                         nhlog::ui()->debug("Got image {}x{}", img.width(), img.height());
 
-                        this->setThumbnail(img);
+                        this->setThumbnail(img, previewUrlFor(img));
 
                         if (!dimensions_.isValid())
                             this->dimensions_ = img.size();
@@ -1288,11 +1295,11 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
 }
 
 void
-MediaUpload::finishProcessing(QSize dimensions, QImage thumbnail, QString blurhash)
+MediaUpload::finishProcessing(QSize dimensions, QImage thumbnail, QUrl preview, QString blurhash)
 {
     dimensions_ = dimensions;
     blurhash_   = std::move(blurhash);
-    setThumbnail(std::move(thumbnail));
+    setThumbnail(std::move(thumbnail), std::move(preview));
 
     processing_ = false;
 

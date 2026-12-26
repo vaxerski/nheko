@@ -104,7 +104,7 @@ public:
 
     QImage thumbnailImg() const { return thumbnail_; }
     QString thumbnailUrl() const { return thumbnailUrl_; }
-    QUrl thumbnailDataUrl() const;
+    QUrl thumbnailDataUrl() const { return thumbnailPreview_; }
     [[nodiscard]] uint64_t thumbnailSize() const { return thumbnailSize_; }
 
     void setFilename(QString fn)
@@ -126,14 +126,15 @@ public slots:
     void startUpload();
 
 private slots:
-    void setThumbnail(QImage img)
+    void setThumbnail(QImage img, QUrl preview)
     {
-        this->thumbnail_ = std::move(img);
+        this->thumbnail_        = std::move(img);
+        this->thumbnailPreview_ = std::move(preview);
         emit thumbnailChanged();
     }
 
 private:
-    void finishProcessing(QSize dimensions, QImage thumbnail, QString blurhash);
+    void finishProcessing(QSize dimensions, QImage thumbnail, QUrl preview, QString blurhash);
 
 public:
     // void uploadThumbnail(QImage img);
@@ -149,6 +150,7 @@ public:
     std::optional<mtx::crypto::EncryptedFile> encryptedFile, thumbnailEncryptedFile;
 
     QImage thumbnail_;
+    QUrl thumbnailPreview_;
 
     QSize dimensions_;
     uint64_t size_          = 0;
