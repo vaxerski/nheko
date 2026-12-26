@@ -14,9 +14,11 @@
 #include <QMediaPlayer>
 #include <QMimeData>
 #include <QMimeDatabase>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextBoundaryFinder>
+#include <QThreadPool>
 #include <QVideoFrame>
 #include <QVideoSink>
 
@@ -43,6 +45,26 @@
 #include "blurhash.hpp"
 
 static constexpr size_t INPUT_HISTORY_SIZE = 10;
+
+static QString
+blurhashFor(QImage img)
+{
+    if (img.height() > 200 && img.width() > 360)
+        img = img.scaled(360, 200, Qt::KeepAspectRatioByExpanding);
+
+    std::vector<unsigned char> data;
+    data.reserve(static_cast<size_t>(img.width()) * img.height() * 3);
+    for (int y = 0; y < img.height(); y++) {
+        for (int x = 0; x < img.width(); x++) {
+            auto p = img.pixel(x, y);
+            data.push_back(static_cast<unsigned char>(qRed(p)));
+            data.push_back(static_cast<unsigned char>(qGreen(p)));
+            data.push_back(static_cast<unsigned char>(qBlue(p)));
+        }
+    }
+
+    return QString::fromStdString(blurhash::encode(data.data(), img.width(), img.height(), 4, 3));
+}
 
 std::string
 threadFallbackEventId(const std::string &room_id, const std::string &thread_id)
@@ -1163,24 +1185,23 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
 
     nhlog::ui()->debug("Mime: {}", mimetype_.toStdString());
     if (mimeClass_ == u"image") {
-        QImage img = utils::readImage(data);
-        setThumbnail(img.scaled(
-          std::min(800, img.width()), std::min(800, img.height()), Qt::KeepAspectRatioByExpanding));
+        processing_ = true;
 
-        dimensions_ = img.size();
-        if (img.height() > 200 && img.width() > 360)
-            img = img.scaled(360, 200, Qt::KeepAspectRatioByExpanding);
-        std::vector<unsigned char> data_;
-        for (int y = 0; y < img.height(); y++) {
-            for (int x = 0; x < img.width(); x++) {
-                auto p = img.pixel(x, y);
-                data_.push_back(static_cast<unsigned char>(qRed(p)));
-                data_.push_back(static_cast<unsigned char>(qGreen(p)));
-                data_.push_back(static_cast<unsigned char>(qBlue(p)));
-            }
-        }
-        blurhash_ =
-          QString::fromStdString(blurhash::encode(data_.data(), img.width(), img.height(), 4, 3));
+        // only copies go to the worker, the result is dropped if we are gone by then
+        QThreadPool::globalInstance()->start([self = QPointer<MediaUpload>(this), data = data] {
+            QImage img       = utils::readImage(data);
+            QImage thumbnail = img.scaled(std::min(800, img.width()),
+                                          std::min(800, img.height()),
+                                          Qt::KeepAspectRatioByExpanding);
+            QString blurhash = blurhashFor(img);
+
+            QMetaObject::invokeMethod(
+              QCoreApplication::instance(),
+              [self, dimensions = img.size(), thumbnail, blurhash]() mutable {
+                  if (self)
+                      self->finishProcessing(dimensions, std::move(thumbnail), std::move(blurhash));
+              });
+        });
     } else if (mimeClass_ == u"video" || mimeClass_ == u"audio") {
         auto mediaPlayer = new QMediaPlayer(this);
         mediaPlayer->setAudioOutput(nullptr);
@@ -1211,19 +1232,7 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
                         if (!dimensions_.isValid())
                             this->dimensions_ = img.size();
 
-                        if (img.height() > 200 && img.width() > 360)
-                            img = img.scaled(360, 200, Qt::KeepAspectRatioByExpanding);
-                        std::vector<unsigned char> data_;
-                        for (int y = 0; y < img.height(); y++) {
-                            for (int x = 0; x < img.width(); x++) {
-                                auto p = img.pixel(x, y);
-                                data_.push_back(static_cast<unsigned char>(qRed(p)));
-                                data_.push_back(static_cast<unsigned char>(qGreen(p)));
-                                data_.push_back(static_cast<unsigned char>(qBlue(p)));
-                            }
-                        }
-                        blurhash_ = QString::fromStdString(
-                          blurhash::encode(data_.data(), img.width(), img.height(), 4, 3));
+                        blurhash_ = blurhashFor(img);
                     });
             mediaPlayer->setVideoOutput(newSurface);
         }
@@ -1279,8 +1288,26 @@ MediaUpload::MediaUpload(std::unique_ptr<QIODevice> source_,
 }
 
 void
+MediaUpload::finishProcessing(QSize dimensions, QImage thumbnail, QString blurhash)
+{
+    dimensions_ = dimensions;
+    blurhash_   = std::move(blurhash);
+    setThumbnail(std::move(thumbnail));
+
+    processing_ = false;
+
+    if (uploadPending_)
+        startUpload();
+}
+
+void
 MediaUpload::startUpload()
 {
+    if (processing_) {
+        uploadPending_ = true;
+        return;
+    }
+
     if (!thumbnail_.isNull() && thumbnailUrl_.isEmpty()) {
         QByteArray ba;
         QBuffer buffer(&ba);

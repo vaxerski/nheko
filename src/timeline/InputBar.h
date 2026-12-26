@@ -132,6 +132,9 @@ private slots:
         emit thumbnailChanged();
     }
 
+private:
+    void finishProcessing(QSize dimensions, QImage thumbnail, QString blurhash);
+
 public:
     // void uploadThumbnail(QImage img);
 
@@ -152,6 +155,10 @@ public:
     uint64_t thumbnailSize_ = 0;
     uint64_t duration_      = 0;
     bool encrypt_;
+
+    // image is decoded in the background, uploading waits for it
+    bool processing_    = false;
+    bool uploadPending_ = false;
 };
 
 class InputBar final : public QObject
