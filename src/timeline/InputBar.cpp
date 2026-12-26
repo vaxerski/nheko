@@ -1285,7 +1285,7 @@ MediaUpload::startUpload()
         QByteArray ba;
         QBuffer buffer(&ba);
         buffer.open(QIODevice::WriteOnly);
-        thumbnail_.save(&buffer, "PNG", 0);
+        thumbnail_.save(&buffer, "PNG");
         if (type() == MediaType::Image && ba.size() >= (data.size() - data.size() / 10)) {
             nhlog::ui()->info(
               "Thumbnail is not a lot smaller than original image, not uploading it");
