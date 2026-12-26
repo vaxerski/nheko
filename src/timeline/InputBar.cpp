@@ -66,6 +66,14 @@ blurhashFor(QImage img)
     return QString::fromStdString(blurhash::encode(data.data(), img.width(), img.height(), 4, 3));
 }
 
+static std::string
+encryptPayload(const std::string &payload, std::optional<mtx::crypto::EncryptedFile> &file)
+{
+    mtx::crypto::BinaryBuf buf;
+    std::tie(buf, file) = mtx::crypto::encrypt_file(payload);
+    return mtx::crypto::to_string(buf);
+}
+
 std::string
 threadFallbackEventId(const std::string &room_id, const std::string &thread_id)
 {
@@ -1315,60 +1323,97 @@ MediaUpload::startUpload()
         return;
     }
 
-    if (!thumbnail_.isNull() && thumbnailUrl_.isEmpty()) {
-        QByteArray ba;
-        QBuffer buffer(&ba);
-        buffer.open(QIODevice::WriteOnly);
-        thumbnail_.save(&buffer, "PNG");
-        if (type() == MediaType::Image && ba.size() >= (data.size() - data.size() / 10)) {
-            nhlog::ui()->info(
-              "Thumbnail is not a lot smaller than original image, not uploading it");
-            nhlog::ui()->debug(
-              "\n    Image size: {:9d}\nThumbnail size: {:9d}", data.size(), ba.size());
-        } else {
-            auto payload = std::string(ba.data(), ba.size());
-            if (encrypt_) {
-                mtx::crypto::BinaryBuf buf;
-                std::tie(buf, thumbnailEncryptedFile) =
-                  mtx::crypto::encrypt_file(std::move(payload));
-                payload = mtx::crypto::to_string(buf);
+    // encoding and encrypting big files takes a while, so only copies go to the worker
+    QThreadPool::globalInstance()->start([self      = QPointer<MediaUpload>(this),
+                                          data      = data,
+                                          thumbnail = thumbnail_,
+                                          isImage   = type() == MediaType::Image,
+                                          encrypt   = encrypt_] {
+        std::string thumbnailPayload;
+        std::optional<mtx::crypto::EncryptedFile> thumbnailFile;
+
+        if (!thumbnail.isNull()) {
+            QByteArray ba;
+            QBuffer buffer(&ba);
+            buffer.open(QIODevice::WriteOnly);
+            thumbnail.save(&buffer, "PNG");
+
+            if (isImage && ba.size() >= (data.size() - data.size() / 10)) {
+                nhlog::ui()->info(
+                  "Thumbnail is not a lot smaller than original image, not uploading it");
+                nhlog::ui()->debug(
+                  "\n    Image size: {:9d}\nThumbnail size: {:9d}", data.size(), ba.size());
+            } else {
+                thumbnailPayload = std::string(ba.data(), ba.size());
+                if (encrypt)
+                    thumbnailPayload = encryptPayload(thumbnailPayload, thumbnailFile);
             }
-            thumbnailSize_ = payload.size();
-
-            http::client()->upload(
-              payload,
-              encryptedFile ? "application/octet-stream" : "image/png",
-              "",
-              [this](const mtx::responses::ContentURI &res, mtx::http::RequestErr err) mutable {
-                  if (err) {
-                      emit ChatPage::instance()->showNotification(
-                        tr("Failed to upload media. Please try again."));
-                      nhlog::net()->warn("failed to upload media: {} {} ({})",
-                                         err->matrix_error.error,
-                                         to_string(err->matrix_error.errcode),
-                                         static_cast<int>(err->status_code));
-                      thumbnail_ = QImage();
-                      startUpload();
-                      return;
-                  }
-
-                  thumbnailUrl_ = QString::fromStdString(res.content_uri);
-                  if (thumbnailEncryptedFile)
-                      thumbnailEncryptedFile->url = res.content_uri;
-
-                  startUpload();
-              });
-            return;
         }
+
+        std::optional<mtx::crypto::EncryptedFile> file;
+        auto payload = std::string(data.data(), data.size());
+        if (encrypt)
+            payload = encryptPayload(payload, file);
+
+        QMetaObject::invokeMethod(QCoreApplication::instance(),
+                                  [self,
+                                   thumbnailPayload = std::move(thumbnailPayload),
+                                   thumbnailFile    = std::move(thumbnailFile),
+                                   payload          = std::move(payload),
+                                   file             = std::move(file)]() mutable {
+                                      if (!self)
+                                          return;
+
+                                      self->thumbnailEncryptedFile = std::move(thumbnailFile);
+                                      self->thumbnailSize_         = thumbnailPayload.size();
+                                      self->encryptedFile          = std::move(file);
+                                      self->size_                  = payload.size();
+                                      self->payload_               = std::move(payload);
+
+                                      self->uploadThumbnail(thumbnailPayload);
+                                  });
+    });
+}
+
+void
+MediaUpload::uploadThumbnail(const std::string &payload)
+{
+    if (payload.empty()) {
+        uploadPayload();
+        return;
     }
 
-    auto payload = std::string(data.data(), data.size());
-    if (encrypt_) {
-        mtx::crypto::BinaryBuf buf;
-        std::tie(buf, encryptedFile) = mtx::crypto::encrypt_file(std::move(payload));
-        payload                      = mtx::crypto::to_string(buf);
-    }
-    size_ = payload.size();
+    http::client()->upload(
+      payload,
+      thumbnailEncryptedFile ? "application/octet-stream" : "image/png",
+      "",
+      [this](const mtx::responses::ContentURI &res, mtx::http::RequestErr err) mutable {
+          if (err) {
+              emit ChatPage::instance()->showNotification(
+                tr("Failed to upload media. Please try again."));
+              nhlog::net()->warn("failed to upload media: {} {} ({})",
+                                 err->matrix_error.error,
+                                 to_string(err->matrix_error.errcode),
+                                 static_cast<int>(err->status_code));
+              thumbnail_ = QImage();
+              uploadPayload();
+              return;
+          }
+
+          thumbnailUrl_ = QString::fromStdString(res.content_uri);
+          if (thumbnailEncryptedFile)
+              thumbnailEncryptedFile->url = res.content_uri;
+
+          uploadPayload();
+      });
+}
+
+void
+MediaUpload::uploadPayload()
+{
+    // the http client keeps its own copy of the payload
+    auto payload = std::move(payload_);
+    payload_     = {};
 
     http::client()->upload(
       payload,

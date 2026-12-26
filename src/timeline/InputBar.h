@@ -135,6 +135,8 @@ private slots:
 
 private:
     void finishProcessing(QSize dimensions, QImage thumbnail, QUrl preview, QString blurhash);
+    void uploadThumbnail(const std::string &payload);
+    void uploadPayload();
 
 public:
     // void uploadThumbnail(QImage img);
@@ -161,6 +163,9 @@ public:
     // image is decoded in the background, uploading waits for it
     bool processing_    = false;
     bool uploadPending_ = false;
+
+    // prepared (and encrypted) file, kept around while the thumbnail uploads
+    std::string payload_;
 };
 
 class InputBar final : public QObject
